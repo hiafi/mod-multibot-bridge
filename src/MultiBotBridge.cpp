@@ -1337,10 +1337,11 @@ std::string GetRaceName(uint8 raceId)
 
 // Classless Hero HC10: a Hero bot (class 10) plays as its stored profile class, and the MultiBot addon has no class
 // 10, so every read of the bot's own class (talents, specs, class commands, the roster and detail payloads) takes
-// the profile. getClassMask() for every stock class.
+// the profile. getClassMask() for every stock class; 0 for no bot.
 uint32 BotClassMask(Player const* bot)
 {
-    return 1u << (PlayerbotAI::BotClass(bot) - 1);
+    uint8 const cls = PlayerbotAI::BotClass(bot);
+    return cls ? 1u << (cls - 1) : 0;
 }
 
 std::string GetClassName(uint8 classId)
