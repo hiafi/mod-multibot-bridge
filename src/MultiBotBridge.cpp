@@ -1335,6 +1335,14 @@ std::string GetRaceName(uint8 raceId)
     return "Unknown";
 }
 
+// Classless Hero HC10: a Hero bot (class 10) plays as its stored profile class, and the MultiBot addon has no class
+// 10, so every read of the bot's own class (talents, specs, class commands, the roster and detail payloads) takes
+// the profile. getClassMask() for every stock class.
+uint32 BotClassMask(Player const* bot)
+{
+    return 1u << (PlayerbotAI::BotClass(bot) - 1);
+}
+
 std::string GetClassName(uint8 classId)
 {
     switch (classId)
@@ -1463,7 +1471,7 @@ BotDetailData BuildBotDetail(Player* bot)
     detail.name = bot->GetName();
     detail.race = GetRaceName(static_cast<uint8>(bot->getRace()));
     detail.gender = static_cast<uint8>(bot->getGender()) == 1 ? "Female" : "Male";
-    detail.className = GetClassName(static_cast<uint8>(bot->getClass()));
+    detail.className = GetClassName(PlayerbotAI::BotClass(bot));  // HC10 profile class
     detail.level = bot->GetLevel();
     detail.talentTabs = BuildTalentTabPoints(bot);
     detail.itemLevelScore = BuildItemLevelScore(bot);
@@ -1848,7 +1856,7 @@ void SimulateTalentSpecLearn(
 
     TalentTabEntry const* const tabInfo = sTalentTabStore.LookupEntry(talent->TalentTab);
     if (!tabInfo || tabInfo->tabpage >= expectedTabs.size() ||
-        !(tabInfo->ClassMask & bot->getClassMask()))
+        !(tabInfo->ClassMask & BotClassMask(bot)))  // HC10 profile class
     {
         return;
     }
@@ -1898,7 +1906,7 @@ bool BuildLevelAdjustedTalentSpecTabs(
     if (!bot || specIndex >= MAX_SPECNO)
         return false;
 
-    uint32 const classId = bot->getClass();
+    uint32 const classId = PlayerbotAI::BotClass(bot);  // HC10 profile class
     if (classId >= MAX_CLASSES)
         return false;
 
@@ -1907,7 +1915,7 @@ bool BuildLevelAdjustedTalentSpecTabs(
         return false;
 
     std::map<uint32, TalentEntry const*> talentsByPosition;
-    uint32 const classMask = bot->getClassMask();
+    uint32 const classMask = BotClassMask(bot);  // HC10 profile class
     for (uint32 index = 0; index < sTalentStore.GetNumRows(); ++index)
     {
         TalentEntry const* const talent = sTalentStore.LookupEntry(index);
@@ -2022,7 +2030,7 @@ std::vector<TalentSpecEntryData> BuildTalentSpecEntries(Player* bot)
     if (!bot)
         return entries;
 
-    uint8 const classId = static_cast<uint8>(bot->getClass());
+    uint8 const classId = PlayerbotAI::BotClass(bot);  // HC10 profile class
 
     for (uint32 specIndex = 0; specIndex <= 30; ++specIndex)
     {
@@ -7033,7 +7041,7 @@ bool ValidateTalentApplyBuild(
         return false;
 
     std::array<std::vector<TalentEntry const*>, 3> classTalents;
-    uint32 const classMask = bot->getClassMask();
+    uint32 const classMask = BotClassMask(bot);  // HC10 profile class
 
     for (uint32 index = 0; index < sTalentStore.GetNumRows(); ++index)
     {
@@ -7125,7 +7133,7 @@ bool ValidateTalentApplyBuild(
     if (!requestedPoints || requestedPoints > bot->CalculateTalentsPoints())
         return false;
 
-    parsed = PlayerbotAIConfig::ParseTempTalentsOrder(bot->getClass(), build);
+    parsed = PlayerbotAIConfig::ParseTempTalentsOrder(PlayerbotAI::BotClass(bot), build);  // HC10 profile class
     if (parsed.empty())
         return false;
 
@@ -10559,7 +10567,7 @@ bool ResolveHunterPetControlBot(
         return false;
     }
 
-    if (bot->getClass() != CLASS_HUNTER)
+    if (PlayerbotAI::BotClass(bot) != CLASS_HUNTER)  // HC10 profile class
     {
         reason = "NOT_HUNTER";
         return false;
@@ -10852,7 +10860,7 @@ bool CreateManagedHunterPet(
     std::string& resultName,
     std::string& reason)
 {
-    if (!bot || bot->getClass() != CLASS_HUNTER || bot->GetLevel() < 10)
+    if (!bot || PlayerbotAI::BotClass(bot) != CLASS_HUNTER || bot->GetLevel() < 10)  // HC10 profile class
     {
         reason = "LEVEL_TOO_LOW";
         return false;
@@ -13131,7 +13139,7 @@ bool ResolveRogueDpsStrategyAlias(
     resolvedChanges = changes;
     resolvedOperations = operations;
 
-    if (!bot || botState != BOT_STATE_COMBAT || bot->getClass() != CLASS_ROGUE)
+    if (!bot || botState != BOT_STATE_COMBAT || PlayerbotAI::BotClass(bot) != CLASS_ROGUE)  // HC10 profile class
         return true;
 
     bool hasDpsAlias = false;
@@ -13429,7 +13437,7 @@ bool IsWarlockStoneStrategyMutation(
     BotState botState,
     std::vector<StrategyMutationOperation> const& operations)
 {
-    if (!bot || botState != BOT_STATE_NON_COMBAT || bot->getClass() != CLASS_WARLOCK)
+    if (!bot || botState != BOT_STATE_NON_COMBAT || PlayerbotAI::BotClass(bot) != CLASS_WARLOCK)  // HC10 profile class
         return false;
 
     for (StrategyMutationOperation const& operation : operations)
@@ -13607,7 +13615,8 @@ WarlockStoneSwitchResult TryForceWarlockStoneSwitch(
     bool hadFirestoneStrategy,
     bool hadSpellstoneStrategy)
 {
-    if (!requester || !bot || !botAI || botState != BOT_STATE_NON_COMBAT || bot->getClass() != CLASS_WARLOCK)
+    if (!requester || !bot || !botAI || botState != BOT_STATE_NON_COMBAT ||
+        PlayerbotAI::BotClass(bot) != CLASS_WARLOCK)  // HC10 profile class
         return WarlockStoneSwitchResult::NotRequired;
 
     bool const hasFirestoneStrategy = botAI->HasStrategy("firestone", BOT_STATE_NON_COMBAT);
@@ -14722,7 +14731,8 @@ void CompletePendingOrdinaryWarlockStoneSwitch(
         return;
     }
 
-    if (!bot || bot->GetGUID() != pending.botGuid || !bot->IsInWorld() || bot->getClass() != CLASS_WARLOCK)
+    if (!bot || bot->GetGUID() != pending.botGuid || !bot->IsInWorld() ||
+        PlayerbotAI::BotClass(bot) != CLASS_WARLOCK)  // HC10 profile class
     {
         FinishPendingOrdinaryWarlockStoneSwitch(bot, botGuid, token, false, "STONE_STATE_INVALID");
         return;
@@ -15035,7 +15045,7 @@ DeferredOrdinaryWarlockStoneStartResult TryBeginDeferredOrdinaryWarlockStoneSwit
     std::vector<StrategyMutationOperation> const& operations,
     std::string& failureReason)
 {
-    if (!requester || !bot || stateScope != "N" || bot->getClass() != CLASS_WARLOCK)
+    if (!requester || !bot || stateScope != "N" || PlayerbotAI::BotClass(bot) != CLASS_WARLOCK)  // HC10 profile class
         return DeferredOrdinaryWarlockStoneStartResult::NotApplicable;
 
     PlayerbotAI* const botAI = GetBotAI(bot);
@@ -19833,7 +19843,9 @@ std::string BuildRosterPayload(Player* player)
             out << ';';
         first = false;
 
-        out << bot->GetName() << ',' << static_cast<uint32>(bot->getClass()) << ',' << static_cast<uint32>(bot->GetLevel())
+        // HC10 profile class (the addon has no class 10)
+        out << bot->GetName() << ',' << static_cast<uint32>(PlayerbotAI::BotClass(bot)) << ','
+            << static_cast<uint32>(bot->GetLevel())
             << ',' << static_cast<uint32>(bot->GetMapId()) << ',' << (bot->IsAlive() ? '1' : '0') << ','
             << GetPct(bot->GetHealth(), bot->GetMaxHealth()) << ',' << GetPct(bot->GetPower(POWER_MANA), bot->GetMaxPower(POWER_MANA));
     }
