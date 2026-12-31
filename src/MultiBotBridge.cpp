@@ -7,10 +7,12 @@
 #include "DBCStores.h"
 #include "BudgetValues.h"
 #include "ChatHelper.h"
+#include "CompanionMgr.h"
 #include "GameObject.h"
 #include "Group.h"
 #include "GuildMgr.h"
 #include "Item.h"
+#include "ItemEnchantmentMgr.h"
 #include "ItemPackets.h"
 #include "ItemUsageValue.h"
 #include "LootObjectStack.h"
@@ -290,6 +292,7 @@ char const* const kInventoryBulkSellCapability = "INVENTORY_BULK_SELL_V1";
 char const* const kInventoryOpenCapability = "INVENTORY_OPEN_V1";
 char const* const kLootRuleItemCapability = "LOOT_RULE_ITEM_V1";
 char const* const kLootUpgradesCapability = "LOOT_UPGRADES_V1";
+char const* const kCompanionsCapability = "COMPANIONS_V1";
 char const* const kQuestAbandonCapability = "QUEST_ABANDON_V1";
 char const* const kQuestAbandonTargetCapability = "QUEST_ABANDON_TARGET_V1";
 char const* const kTalentApplyCapability = "TALENT_APPLY_V1";
@@ -483,6 +486,7 @@ bool SendCapabilitiesPackets(Player* player, ChatMsg chatType)
         kInventoryOpenCapability,
         kLootRuleItemCapability,
         kLootUpgradesCapability,
+        kCompanionsCapability,
         kQuestAbandonCapability,
         kQuestAbandonTargetCapability,
         kTalentApplyCapability,
@@ -5172,6 +5176,263 @@ void SendLootUpgradePackets(Player* requester, ChatMsg replyType, std::string co
     }
 
     SendAddonPacket(requester, replyType, "LOOT_UPGRADES_END", requestToken);
+}
+
+// COMPANIONS: the guild's bot companions, their gear and their raid teams, for the companion window (mod-playerbots
+// CompanionMgr)
+std::size_t constexpr kCompanionsRateLimit = 40;
+std::chrono::milliseconds constexpr kCompanionsRateWindow(10000);
+std::size_t constexpr kMaxCompanionTextLength = 96;  // bytes; CompanionMgr limits the letters
+
+bool ConsumeCompanionsRateLimit(Player* requester)
+{
+    static std::mutex lock;
+    static std::map<ObjectGuid, std::deque<std::chrono::steady_clock::time_point>> requests;
+
+    std::chrono::steady_clock::time_point const now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> guard(lock);
+    for (auto it = requests.begin(); it != requests.end();)
+    {
+        while (!it->second.empty() && now - it->second.front() >= kCompanionsRateWindow)
+            it->second.pop_front();
+
+        it = it->second.empty() ? requests.erase(it) : std::next(it);
+    }
+
+    std::deque<std::chrono::steady_clock::time_point>& mine = requests[requester->GetGUID()];
+    if (mine.size() >= kCompanionsRateLimit)
+        return false;
+
+    mine.push_back(now);
+    return true;
+}
+
+// Entries joined by "," behind a prefix, in as many packets as the wire length needs
+class CompanionListSender
+{
+public:
+    CompanionListSender(Player* requester, ChatMsg replyType, std::string const& opcode, std::string const& prefix)
+        : _requester(requester), _replyType(replyType), _opcode(opcode), _prefix(prefix)
+    {
+    }
+
+    ~CompanionListSender() { Flush(); }
+
+    void Add(std::string const& entry)
+    {
+        // The envelope and the two separators
+        if (_opcode.size() + _prefix.size() + _entries.size() + entry.size() + 10 > kMaxBridgeWireLength)
+            Flush();
+
+        _entries += (_entries.empty() ? "" : ",") + entry;
+    }
+
+private:
+    void Flush()
+    {
+        if (!_entries.empty())
+            SendAddonPacket(_requester, _replyType, _opcode, _prefix + kFieldSeparator + _entries);
+
+        _entries.clear();
+    }
+
+    Player* _requester;
+    ChatMsg _replyType;
+    std::string _opcode;
+    std::string _prefix;
+    std::string _entries;
+};
+
+// Empty slots count as 0, a two-hander as both hands unless something is in the off hand
+uint32 GetCompanionItemLevel(std::vector<CompanionGear> const& gear)
+{
+    std::size_t constexpr slots = 17;
+    uint32 sum = 0;
+    uint32 twoHander = 0;
+    bool offHand = false;
+    for (CompanionGear const& item : gear)
+    {
+        ItemTemplate const* const proto = sObjectMgr->GetItemTemplate(item.Entry);
+        if (!proto)
+            continue;
+
+        sum += proto->ItemLevel;
+        if (item.Slot == EQUIPMENT_SLOT_MAINHAND && proto->InventoryType == INVTYPE_2HWEAPON)
+            twoHander = proto->ItemLevel;
+
+        offHand = offHand || item.Slot == EQUIPMENT_SLOT_OFFHAND;
+    }
+
+    return (sum + (offHand ? 0 : twoHander)) / slots;
+}
+
+void SendCompanionPackets(Player* requester, ChatMsg replyType, std::string const& requestToken)
+{
+    CompanionMgr::Instance().RequestRoster(requester,
+        [replyType, requestToken](Player* requester, std::vector<CompanionInfo> const& roster)
+        {
+            std::string const separator(1, kFieldSeparator);
+            std::ostringstream begin;
+            begin << requestToken << kFieldSeparator << (requester->GetGuildId() ? 1 : 0) << kFieldSeparator
+                  << sPlayerbotAIConfig.MaxCompanionsPerGuild;
+            SendAddonPacket(requester, replyType, "COMPANIONS_BEGIN", begin.str());
+
+            for (CompanionInfo const& info : roster)
+            {
+                uint32 const guid = info.Guid.GetCounter();
+                std::ostringstream payload;
+                payload << requestToken << kFieldSeparator << guid << kFieldSeparator << UrlEncodeField(info.Name)
+                        << kFieldSeparator << uint32(info.Class) << kFieldSeparator << uint32(info.Race)
+                        << kFieldSeparator << uint32(info.Gender) << kFieldSeparator << uint32(info.Level)
+                        << kFieldSeparator << uint32(info.SpecTab) << kFieldSeparator << uint32(info.Role)
+                        << kFieldSeparator << uint32(info.Status) << kFieldSeparator << (info.CanRelease ? 1 : 0)
+                        << kFieldSeparator << GetCompanionItemLevel(info.Gear) << kFieldSeparator
+                        << UrlEncodeField(info.MasterName);
+                SendAddonPacket(requester, replyType, "COMPANION", payload.str());
+
+                // slot:entry:item level:quality:enchant:random property:suffix factor
+                CompanionListSender gear(requester, replyType, "COMPANION_GEAR",
+                                         requestToken + separator + std::to_string(guid));
+                for (CompanionGear const& item : info.Gear)
+                {
+                    ItemTemplate const* const proto = sObjectMgr->GetItemTemplate(item.Entry);
+                    if (!proto)
+                        continue;
+
+                    uint32 const suffixFactor = item.RandomProperty < 0 ? GenerateEnchSuffixFactor(item.Entry) : 0;
+                    std::ostringstream entry;
+                    entry << uint32(item.Slot) << ':' << item.Entry << ':' << proto->ItemLevel << ':'
+                          << proto->Quality << ':' << item.Enchant << ':' << item.RandomProperty << ':'
+                          << suffixFactor;
+                    gear.Add(entry.str());
+                }
+            }
+
+            for (CompanionTeam const& team : CompanionMgr::Instance().GetTeams(requester))
+            {
+                std::string const prefix = requestToken + separator + std::to_string(team.Id);
+                SendAddonPacket(requester, replyType, "COMPANION_TEAM",
+                                prefix + separator + UrlEncodeField(team.Name));
+
+                CompanionListSender members(requester, replyType, "COMPANION_TEAM_MEMBERS", prefix);
+                for (ObjectGuid guid : team.Members)
+                    members.Add(std::to_string(guid.GetCounter()));
+            }
+
+            SendAddonPacket(requester, replyType, "COMPANIONS_END", requestToken);
+        });
+}
+
+// Runs one action of the companion window; false for a malformed one. Text is what to tell the player
+bool RunCompanionAction(Player* requester, std::string const& action, std::vector<std::string> const& args, std::string& text)
+{
+    CompanionMgr& mgr = CompanionMgr::Instance();
+    auto const parseGuid = [&](std::size_t index, ObjectGuid& guid)
+    {
+        uint32 value = 0;
+        if (!TryParseUint32Field(args[index], 1, std::numeric_limits<uint32>::max(), value))
+            return false;
+
+        guid = ObjectGuid::Create<HighGuid::Player>(value);
+        return true;
+    };
+    auto const parseByte = [&](std::size_t index, uint8& byte)
+    {
+        uint32 value = 0;
+        if (!TryParseUint32Field(args[index], 0, 255, value))
+            return false;
+
+        byte = static_cast<uint8>(value);
+        return true;
+    };
+
+    if (action == "RECRUIT" && args.empty())
+    {
+        Player* const target = ObjectAccessor::FindConnectedPlayer(requester->GetTarget());
+        text = target && target != requester ? mgr.Recruit(requester, target->GetGUID())
+                                             : "Target the random bot you want to recruit.";
+        return true;
+    }
+
+    if (action == "CREATE" && args.size() == 4)
+    {
+        uint8 cls = 0;
+        uint8 race = 0;
+        uint8 gender = 0;
+        std::string name;
+        if (!parseByte(0, cls) || !parseByte(1, race) || !parseByte(2, gender) || gender > GENDER_FEMALE ||
+            !sChrClassesStore.LookupEntry(cls) || !sChrRacesStore.LookupEntry(race) ||
+            !TryUrlDecodeField(args[3], name, kMaxCompanionTextLength, false))
+            return false;
+
+        text = mgr.Create(requester, cls, race, gender, name);
+        return true;
+    }
+
+    if ((action == "LOGIN" || action == "LOGOUT" || action == "RELEASE") && args.size() == 1)
+    {
+        ObjectGuid guid;
+        if (!parseGuid(0, guid))
+            return false;
+
+        text = action == "LOGIN" ? mgr.Login(requester, guid)
+            : action == "LOGOUT" ? mgr.Logout(requester, guid) : mgr.Release(requester, guid);
+        return true;
+    }
+
+    if (action == "LOGOUT_ALL" && args.empty())
+    {
+        text = mgr.LogoutAll(requester);
+        return true;
+    }
+
+    if (action == "TEAM_CREATE" && args.size() == 1)
+    {
+        std::string name;
+        if (!TryUrlDecodeField(args[0], name, kMaxCompanionTextLength, false))
+            return false;
+
+        text = mgr.CreateTeam(requester, Trim(name));
+        return true;
+    }
+
+    uint32 teamId = 0;
+    if (args.empty() || !TryParseUint32Field(args[0], 1, std::numeric_limits<uint32>::max(), teamId))
+        return false;
+
+    if (args.size() == 1)
+    {
+        if (action == "TEAM_DELETE")
+            text = mgr.DeleteTeam(requester, teamId);
+        else if (action == "TEAM_CALL")
+            text = mgr.CallTeam(requester, teamId);
+        else if (action == "TEAM_DISMISS")
+            text = mgr.DismissTeam(requester, teamId);
+        else
+            return false;
+
+        return true;
+    }
+
+    if (args.size() != 2)
+        return false;
+
+    if (action == "TEAM_RENAME")
+    {
+        std::string name;
+        if (!TryUrlDecodeField(args[1], name, kMaxCompanionTextLength, false))
+            return false;
+
+        text = mgr.RenameTeam(requester, teamId, Trim(name));
+        return true;
+    }
+
+    ObjectGuid guid;
+    if ((action != "TEAM_ADD" && action != "TEAM_REMOVE") || !parseGuid(1, guid))
+        return false;
+
+    text = action == "TEAM_ADD" ? mgr.AddToTeam(requester, teamId, guid) : mgr.RemoveFromTeam(requester, teamId, guid);
+    return true;
 }
 
 void SendBotSkillPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken)
@@ -21506,6 +21767,23 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
             return true;
         }
 
+        // GET~COMPANIONS~<token>
+        if (requestType == "COMPANIONS")
+        {
+            std::string const token = GetSafeErrorToken(fields, 1);
+            if (fields.size() != 2)
+                return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
+
+            if (!IsValidRequestToken(fields[1]))
+                return SendProtocolError(player, replyType, normalized, requestType, "", "BAD_TOKEN");
+
+            if (!ConsumeCompanionsRateLimit(player))
+                return SendProtocolError(player, replyType, normalized, requestType, token, "RATE_LIMIT");
+
+            SendCompanionPackets(player, replyType, token);
+            return true;
+        }
+
         if (requestType == "WARLOCK_STONE_STATE")
         {
             std::string const token = GetSafeErrorToken(fields, 2);
@@ -22516,6 +22794,28 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
             player, replyType, fields[1], fields[2],
             static_cast<uint8>(srcBag), static_cast<uint8>(srcSlot), srcItemId, srcCount,
             static_cast<uint8>(dstBag), static_cast<uint8>(dstSlot), dstItemId, dstCount);
+        return true;
+    }
+
+    // RUN~COMPANION~<token>~<action>[~<argument>...]
+    if (requestType == "COMPANION")
+    {
+        std::string const token = GetSafeErrorToken(fields, 1);
+        if (fields.size() < 3)
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
+
+        if (!IsValidRequestToken(fields[1]))
+            return SendProtocolError(player, replyType, normalized, requestType, "", "BAD_TOKEN");
+
+        if (!ConsumeCompanionsRateLimit(player))
+            return SendProtocolError(player, replyType, normalized, requestType, token, "RATE_LIMIT");
+
+        std::string text;
+        std::vector<std::string> const args(fields.begin() + 3, fields.end());
+        if (!RunCompanionAction(player, fields[2], args, text))
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_ARGUMENT");
+
+        SendAddonPacket(player, replyType, "COMPANION_RESULT", token + std::string(1, kFieldSeparator) + UrlEncodeField(text));
         return true;
     }
 
