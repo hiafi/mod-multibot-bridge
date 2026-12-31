@@ -14,6 +14,7 @@
 #include "ItemPackets.h"
 #include "ItemUsageValue.h"
 #include "LootObjectStack.h"
+#include "LootRollAction.h"
 #include "Log.h"
 #include "Map.h"
 #include "ObjectAccessor.h"
@@ -30,6 +31,7 @@
 #include "PlayerbotMgr.h"
 #include "PlayerbotRepository.h"
 #include "Playerbots.h"
+#include "RandomItemMgr.h"
 #include "RandomPlayerbotMgr.h"
 #include "ReputationMgr.h"
 #include "AttackAction.h"
@@ -46,6 +48,7 @@
 #include "Spell.h"
 #include "SpellHistory.h"
 #include "SpellMgr.h"
+#include "StatsWeightCalculator.h"
 #include "Trainer.h"
 #include "Unit.h"
 #include "World.h"
@@ -286,6 +289,7 @@ char const* const kVendorBuybackCapability = "VENDOR_BUYBACK_V1";
 char const* const kInventoryBulkSellCapability = "INVENTORY_BULK_SELL_V1";
 char const* const kInventoryOpenCapability = "INVENTORY_OPEN_V1";
 char const* const kLootRuleItemCapability = "LOOT_RULE_ITEM_V1";
+char const* const kLootUpgradesCapability = "LOOT_UPGRADES_V1";
 char const* const kQuestAbandonCapability = "QUEST_ABANDON_V1";
 char const* const kQuestAbandonTargetCapability = "QUEST_ABANDON_TARGET_V1";
 char const* const kTalentApplyCapability = "TALENT_APPLY_V1";
@@ -478,6 +482,7 @@ bool SendCapabilitiesPackets(Player* player, ChatMsg chatType)
         kInventoryBulkSellCapability,
         kInventoryOpenCapability,
         kLootRuleItemCapability,
+        kLootUpgradesCapability,
         kQuestAbandonCapability,
         kQuestAbandonTargetCapability,
         kTalentApplyCapability,
@@ -4990,6 +4995,183 @@ void SendSpellbookSnapshot(Player* requester, ChatMsg replyType, std::string con
     }
 
     SendAddonPacket(requester, replyType, "SB_END", bot->GetName() + std::string(1, kFieldSeparator) + requestToken);
+}
+
+// LOOT_UPGRADES: what one item is worth to every member of the requester's group, for the master loot window. Bots are
+// judged by the same value they use to equip, so the answer is what they do once the item is theirs.
+std::size_t constexpr kLootUpgradesRateLimit = 40;
+std::chrono::milliseconds constexpr kLootUpgradesRateWindow(10000);
+
+bool ConsumeLootUpgradesRateLimit(Player* requester)
+{
+    static std::mutex lock;
+    static std::map<ObjectGuid, std::deque<std::chrono::steady_clock::time_point>> requests;
+
+    std::chrono::steady_clock::time_point const now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> guard(lock);
+    for (auto it = requests.begin(); it != requests.end();)
+    {
+        while (!it->second.empty() && now - it->second.front() >= kLootUpgradesRateWindow)
+            it->second.pop_front();
+
+        it = it->second.empty() ? requests.erase(it) : std::next(it);
+    }
+
+    std::deque<std::chrono::steady_clock::time_point>& mine = requests[requester->GetGUID()];
+    if (mine.size() >= kLootUpgradesRateLimit)
+        return false;
+
+    mine.push_back(now);
+    return true;
+}
+
+// The slots an item competes for, in the order the bots compare them
+std::vector<uint8> GetLootUpgradeSlots(Player* member, ItemTemplate const* proto)
+{
+    switch (proto->InventoryType)
+    {
+        case INVTYPE_HEAD: return {EQUIPMENT_SLOT_HEAD};
+        case INVTYPE_NECK: return {EQUIPMENT_SLOT_NECK};
+        case INVTYPE_SHOULDERS: return {EQUIPMENT_SLOT_SHOULDERS};
+        case INVTYPE_CHEST:
+        case INVTYPE_ROBE: return {EQUIPMENT_SLOT_CHEST};
+        case INVTYPE_WAIST: return {EQUIPMENT_SLOT_WAIST};
+        case INVTYPE_LEGS: return {EQUIPMENT_SLOT_LEGS};
+        case INVTYPE_FEET: return {EQUIPMENT_SLOT_FEET};
+        case INVTYPE_WRISTS: return {EQUIPMENT_SLOT_WRISTS};
+        case INVTYPE_HANDS: return {EQUIPMENT_SLOT_HANDS};
+        case INVTYPE_CLOAK: return {EQUIPMENT_SLOT_BACK};
+        case INVTYPE_FINGER: return {EQUIPMENT_SLOT_FINGER1, EQUIPMENT_SLOT_FINGER2};
+        case INVTYPE_TRINKET: return {EQUIPMENT_SLOT_TRINKET1, EQUIPMENT_SLOT_TRINKET2};
+        case INVTYPE_WEAPONMAINHAND: return {EQUIPMENT_SLOT_MAINHAND};
+        case INVTYPE_WEAPONOFFHAND:
+        case INVTYPE_SHIELD:
+        case INVTYPE_HOLDABLE: return {EQUIPMENT_SLOT_OFFHAND};
+        case INVTYPE_RANGED:
+        case INVTYPE_THROWN:
+        case INVTYPE_RANGEDRIGHT:
+        case INVTYPE_RELIC: return {EQUIPMENT_SLOT_RANGED};
+        case INVTYPE_WEAPON:
+        {
+            Item* const mainHand = member->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+            bool const twoHander = mainHand && mainHand->GetTemplate()->InventoryType == INVTYPE_2HWEAPON;
+            if (member->CanDualWield() && !twoHander)
+                return {EQUIPMENT_SLOT_MAINHAND, EQUIPMENT_SLOT_OFFHAND};
+
+            return {EQUIPMENT_SLOT_MAINHAND};
+        }
+        case INVTYPE_2HWEAPON:
+            if (member->CanTitanGrip())
+                return {EQUIPMENT_SLOT_MAINHAND, EQUIPMENT_SLOT_OFFHAND};
+
+            return {EQUIPMENT_SLOT_MAINHAND};
+        default: return {};
+    }
+}
+
+struct LootUpgrade
+{
+    // U upgrade, S wearable but no upgrade, N not for this class, T token of this class
+    char Verdict = 'N';
+    int32 Percent = 0;  // against the worn item it would replace; 0 for an empty slot
+    uint32 WornItemId = 0;
+    int32 WornRandomProperty = 0;
+    uint32 WornItemLevel = 0;
+};
+
+LootUpgrade GetLootUpgrade(Player* member, ItemTemplate const* proto, int32 randomProperty)
+{
+    LootUpgrade result;
+    uint8 const memberClass = PlayerbotAI::BotClass(member);
+
+    if (proto->Class == ITEM_CLASS_MISC)
+    {
+        if (CanBotUseToken(proto, member))
+            result.Verdict = 'T';
+
+        return result;
+    }
+
+    std::vector<uint8> const slots = GetLootUpgradeSlots(member, proto);
+    if (slots.empty() || member->CanUseItem(proto) != EQUIP_ERR_OK ||
+        (proto->Class == ITEM_CLASS_WEAPON && !sRandomItemMgr.CanEquipWeapon(proto, memberClass)) ||
+        (proto->Class == ITEM_CLASS_ARMOR && !sRandomItemMgr.CanEquipArmor(proto, memberClass, member->GetLevel())))
+        return result;
+
+    // As ItemUsageValue::QueryItemUsageForEquip scores
+    StatsWeightCalculator calculator(member);
+    calculator.SetItemSetBonus(false);
+    calculator.SetOverflowPenalty(false);
+    PlayerbotAI* const botAI = GET_PLAYERBOT_AI(member);
+    if (botAI && sRandomPlayerbotMgr.IsSpecPvp(member->GetGUID().GetCounter(), memberClass))
+        calculator.SetPvpSpec(true);
+
+    float const newScore = calculator.CalculateItem(proto->ItemId, randomProperty);
+    if (newScore <= 0.0f)
+        return result;
+
+    // The slot it would improve most: an empty one, else the weakest item
+    float wornScore = 0.0f;
+    for (std::size_t i = 0; i < slots.size(); ++i)
+    {
+        Item* const worn = member->GetItemByPos(INVENTORY_SLOT_BAG_0, slots[i]);
+        int32 const wornProperty = worn ? worn->GetItemRandomPropertyId() : 0;
+        float const score = worn ? calculator.CalculateItem(worn->GetEntry(), wornProperty) : 0.0f;
+        if (i && score >= wornScore)
+            continue;
+
+        wornScore = score;
+        result.WornItemId = worn ? worn->GetEntry() : 0;
+        result.WornRandomProperty = wornProperty;
+        result.WornItemLevel = worn ? worn->GetTemplate()->ItemLevel : 0;
+    }
+
+    if (result.WornItemId)
+        result.Percent = wornScore > 0.0f
+            ? static_cast<int32>(std::clamp(std::round((newScore / wornScore - 1.0f) * 100.0f), -99.0f, 999.0f))
+            : 999;
+
+    bool upgrade = newScore > wornScore * PLAYERBOT_CONFIG(EquipUpgradeThreshold, equipUpgradeThreshold);
+    if (botAI)
+    {
+        std::string const qualifier = randomProperty
+            ? std::to_string(proto->ItemId) + "," + std::to_string(randomProperty)
+            : std::to_string(proto->ItemId);
+        ItemUsage const usage =
+            botAI->GetAiObjectContext()->GetValue<ItemUsage>("item upgrade", qualifier)->Get();
+        upgrade = usage == ITEM_USAGE_EQUIP || usage == ITEM_USAGE_REPLACE;
+    }
+
+    result.Verdict = upgrade ? 'U' : 'S';
+    return result;
+}
+
+void SendLootUpgradePackets(Player* requester, ChatMsg replyType, std::string const& requestToken, ItemTemplate const* proto, int32 randomProperty)
+{
+    Group* const group = requester->GetGroup();
+    bool const gear = proto->Class == ITEM_CLASS_WEAPON || proto->Class == ITEM_CLASS_ARMOR;
+    bool const token = proto->Class == ITEM_CLASS_MISC && proto->SubClass == ITEM_SUBCLASS_JUNK &&
+        proto->Quality == ITEM_QUALITY_EPIC;
+
+    if (group && (gear || token))
+    {
+        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+        {
+            // Other maps run on other threads
+            Player* const member = ref->GetSource();
+            if (!member || !member->IsInWorld() || member->GetMap() != requester->GetMap())
+                continue;
+
+            LootUpgrade const upgrade = GetLootUpgrade(member, proto, randomProperty);
+            std::ostringstream payload;
+            payload << requestToken << kFieldSeparator << UrlEncodeField(member->GetName()) << kFieldSeparator
+                    << upgrade.Verdict << kFieldSeparator << upgrade.Percent << kFieldSeparator << upgrade.WornItemId
+                    << kFieldSeparator << upgrade.WornRandomProperty << kFieldSeparator << upgrade.WornItemLevel;
+            SendAddonPacket(requester, replyType, "LOOT_UPGRADES_ITEM", payload.str());
+        }
+    }
+
+    SendAddonPacket(requester, replyType, "LOOT_UPGRADES_END", requestToken);
 }
 
 void SendBotSkillPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken)
@@ -21292,6 +21474,35 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
                 return SendProtocolError(player, replyType, normalized, requestType, "", "BAD_TOKEN");
 
             SendWeaponEnchantDebugPacket(player, replyType, botName, fields[2]);
+            return true;
+        }
+
+        // GET~LOOT_UPGRADES~<token>~<item id>~<random property: digits, "-" first for a suffix>
+        if (requestType == "LOOT_UPGRADES")
+        {
+            std::string const token = GetSafeErrorToken(fields, 1);
+            if (fields.size() != 4)
+                return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
+
+            if (!IsValidRequestToken(fields[1]))
+                return SendProtocolError(player, replyType, normalized, requestType, "", "BAD_TOKEN");
+
+            bool const suffix = !fields[3].empty() && fields[3].front() == '-';
+            uint32 itemId = 0;
+            uint32 randomProperty = 0;
+            if (!TryParseUint32Field(fields[2], 1, std::numeric_limits<uint32>::max(), itemId) ||
+                !TryParseUint32Field(suffix ? fields[3].substr(1) : fields[3], 0, std::numeric_limits<int32>::max(), randomProperty))
+                return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_NUMBER");
+
+            ItemTemplate const* const proto = sObjectMgr->GetItemTemplate(itemId);
+            if (!proto)
+                return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_ITEM");
+
+            if (!ConsumeLootUpgradesRateLimit(player))
+                return SendProtocolError(player, replyType, normalized, requestType, token, "RATE_LIMIT");
+
+            int32 const signedProperty = static_cast<int32>(randomProperty);
+            SendLootUpgradePackets(player, replyType, token, proto, suffix ? -signedProperty : signedProperty);
             return true;
         }
 
