@@ -68,6 +68,7 @@ The module does **not** expose an arbitrary Playerbots command executor.
 | **Target resolution** | Resolve an authorized bot name to the canonical lifecycle target used by social rosters. |
 | **Bot state** | Framed strategy/state reads used by the addon UI. |
 | **Strategy mutations** | Structured strategy changes for migrated controls. |
+| **Loot upgrades** | `LOOT_UPGRADES_V1` tells the master loot window what an item is worth to each group member on the map: upgrade or not, percent against the worn item, and that item. |
 | **Warlock stones** | `WARLOCK_STONE_STATE_V1` exposes authoritative Firestone/Spellstone physical state, bounded create/apply handling, known-enchant-only physical OFF and specialized silent item application without modifying Playerbots. |
 | **Inventory** | Standard and exact physical inventory snapshots. |
 | **Item actions** | Move, equip, unequip, use, destroy, Trade, vendor sale and related structured results. |
